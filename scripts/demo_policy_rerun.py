@@ -1,17 +1,18 @@
 """
-Real-time Rerun playback of a frozen PPO policy on ManiSkill PickCubeSO100-v1.
+Real-time Rerun playback of a PPO checkpoint on a Genesis Franka task (cube PickCube or drill pick-and-place).
 
-Debugging / qualitative tool only: it is NOT the frozen evaluation protocol
-(single env, sequential seeds). Use rl_lab/scripts/eval_ppo_maniskill.py for numbers.
+Debugging / qualitative tool only: one env, so NOT the frozen evaluation protocol. Use
+submodules/rl_lab/scripts/eval_ppo.py for numbers.
 
-The object (cube), TCP and goal shown in 3D are decoded from the 36-d policy
-observation, i.e. what the policy sees. Robot links come from the simulator.
+Robot and object meshes follow the simulator; for the drill the policy's Object tokens are drawn as ellipsoids
+(real slots solid, Ghost slots as wireframes) at the pose the policy sees.
 
 Examples:
-    # Viewer on this machine (needs a display)
-    python scripts/demo_policy_rerun.py --rr spawn
     # Headless server: web viewer; forward ports 9090 and 9876 (VS Code does it automatically)
     python scripts/demo_policy_rerun.py --rr serve
+    python scripts/demo_policy_rerun.py --task drill --model_path submodules/rl_lab/logs/ppo_genesis_drill/<run>/iter_1000.pt
+    # Viewer on this machine (needs a display)
+    python scripts/demo_policy_rerun.py --rr spawn
     # Native viewer on your laptop: run `rerun` there, then `ssh -R 9876:localhost:9876 <server>`
     python scripts/demo_policy_rerun.py --rr connect
     # Record to file
@@ -19,42 +20,33 @@ Examples:
 """
 
 import argparse
-import sys
 import time
 from pathlib import Path
 from urllib.parse import quote
 
 import numpy as np
+import rerun as rr
+import rerun.blueprint as rrb
 import torch
-import gymnasium as gym
+
+from rl_lab import superquadrics
+from rl_lab.envs.registry import TASKS, make_env
+from rl_lab.geometry import matrix_to_quat
+from rl_lab.rl.evaluation import EVAL_SEED_BASE
+from rl_lab.rl.ppo import PPOAgent
+from rl_lab.rl.ppo_config import CONFIGS
 
 ROOT = Path(__file__).resolve().parents[1]
-RL_LAB = ROOT / "submodules" / "rl_lab"
-sys.path.append(str(RL_LAB))
-
-import rerun as rr  # noqa: E402
-import rerun.blueprint as rrb  # noqa: E402
-import mani_skill.envs  # noqa: E402,F401  (registers ManiSkill tasks with gym)
-from mani_skill.utils.wrappers.flatten import FlattenActionSpaceWrapper  # noqa: E402
-
-from rl.networks import GaussianActor, ValueNet  # noqa: E402
-from rl.evaluation import EVAL_SEED_BASE  # noqa: E402
-from src.ex3_ppo_config import PPO_MANISKILL_PARAMETERS  # noqa: E402
-
-# Layout of the 36-d "state" observation of PickCubeSO100-v1 (verified against
-# env.unwrapped: agent qpos/qvel, then the extras of PickCubeEnv._get_obs_extra).
-QPOS = slice(0, 6)
-IS_GRASPED = 12
-TCP_POSE = slice(13, 20)
-GOAL_POS = slice(20, 23)
-OBJ_POSE = slice(23, 30)
-
-ACTION_NAMES = ["shoulder_pan", "shoulder_lift", "elbow", "wrist_pitch", "wrist_roll", "gripper"]
-LINK_COLORS = {"Fixed_Jaw": (230, 160, 60), "Moving_Jaw": (230, 160, 60)}
+RL_LAB_LOGS = ROOT / "submodules" / "rl_lab" / "logs"
+DEFAULT_MODELS = {
+    "cube": RL_LAB_LOGS / "ppo_genesis/26_10_08_13_19_49_franka_seed42_gamma0.95/iter_500.pt",
+    "drill": RL_LAB_LOGS / "ppo_genesis_drill/26_10_26_11_10_47_drill_reach-surface_seed42_gamma0.98/iter_1000.pt",
+}
+ACTION_NAMES = [f"joint{i}" for i in range(1, 8)] + ["gripper"]
 
 
 def wxyz_to_xyzw(q):
-    return np.asarray([q[1], q[2], q[3], q[0]], dtype=np.float32)
+    return np.asarray(q)[..., [1, 2, 3, 0]]
 
 
 def to_np(x):
@@ -65,12 +57,8 @@ def init_rerun(args):
     blueprint = rrb.Blueprint(
         rrb.Horizontal(
             rrb.Vertical(
-                rrb.Spatial3DView(name="scene (policy view)", origin="world"),
-                rrb.Horizontal(
-                    rrb.Spatial2DView(name="render camera", origin="cameras/render"),
-                    rrb.Spatial2DView(name="base camera rgb", origin="world/base_camera/image/rgb"),
-                    rrb.Spatial2DView(name="base camera depth", origin="world/base_camera/image/depth"),
-                ),
+                rrb.Spatial3DView(name="scene", origin="world"),
+                rrb.Spatial2DView(name="render camera", origin="cameras/render"),
                 row_shares=[3, 2],
             ),
             rrb.Vertical(
@@ -102,92 +90,86 @@ def init_rerun(args):
     rr.log("world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
 
 
-def log_static_scene(env):
-    u = env.unwrapped
-    for link in u.agent.robot.links:
-        # Link.get_visual_meshes is broken in mani_skill 3.0.1 (shadows builtin filter).
-        meshes = link.generate_mesh(lambda _l, _s: True, "visual")
-        mesh = meshes[0] if meshes else None
-        if mesh is None or len(mesh.vertices) == 0:
-            continue
-        rr.log(
-            f"world/robot/{link.name}",
-            rr.Mesh3D(
-                vertex_positions=mesh.vertices,
-                triangle_indices=mesh.faces,
-                vertex_normals=mesh.vertex_normals,
-                albedo_factor=LINK_COLORS.get(link.name, (200, 200, 210)),
-            ),
-            static=True,
-        )
+def entity_vgeoms(env):
+    return {"robot": env.robot.vgeoms, "object": env.object.vgeoms}
 
-    half = float(u.cube_half_size)
-    rr.log("world/cube", rr.Boxes3D(half_sizes=[half] * 3, colors=(220, 50, 50), fill_mode="solid"), static=True)
+
+def log_static_scene(env):
+    for name, vgeoms in entity_vgeoms(env).items():
+        for i, vg in enumerate(vgeoms):
+            mesh = vg.get_trimesh()
+            colors = mesh.visual.vertex_colors[:, :3] if mesh.visual.kind == "vertex" else None
+            rr.log(
+                f"world/{name}/{i}",
+                rr.Mesh3D(
+                    vertex_positions=vg.init_vverts,
+                    triangle_indices=vg.init_vfaces,
+                    vertex_colors=colors,
+                    albedo_factor=None if colors is not None else (200, 200, 210),
+                ),
+                static=True,
+            )
     rr.log("world/tcp", rr.TransformAxes3D(axis_length=0.03), static=True)
 
-    params = {k: to_np(v[0]) for k, v in u.get_sensor_params()["base_camera"].items()}
-    cam = u._sensors["base_camera"].config
-    world_from_cam = np.linalg.inv(np.vstack([params["extrinsic_cv"], [0, 0, 0, 1]]))
-    rr.log(
-        "world/base_camera",
-        rr.Transform3D(translation=world_from_cam[:3, 3], mat3x3=world_from_cam[:3, :3]),
-        static=True,
-    )
-    rr.log(
-        "world/base_camera/image",
-        rr.Pinhole(image_from_camera=params["intrinsic_cv"], resolution=[cam.width, cam.height],
-                   camera_xyz=rr.ViewCoordinates.RDF, image_plane_distance=0.05),
-        static=True,
-    )
+
+def log_tokens(tokens):
+    """Object tokens (P, 18) as ellipsoids with each superquadric's semi-axes: real slots solid, ghosts wireframe."""
+    sq = superquadrics.unpack(tokens)
+    real = to_np(superquadrics.real_mask(tokens))
+    quats = wxyz_to_xyzw(to_np(matrix_to_quat(sq.rotation)))
+    for label, sel, fill in (("real", real, "Solid"), ("ghost", ~real, "MajorWireframe")):
+        rr.log(
+            f"world/tokens/{label}",
+            rr.Ellipsoids3D(
+                centers=to_np(sq.translation)[sel],
+                half_sizes=to_np(sq.scale)[sel],
+                quaternions=quats[sel],
+                colors=(80, 160, 255) if label == "real" else (150, 150, 150),
+                fill_mode=fill,
+            ),
+        )
 
 
-def log_step(env, obs, action, reward, value, info, log_cameras):
-    u = env.unwrapped
-    o = to_np(obs[0])
+def log_step(env, action, reward, value, info, log_camera):
+    for name, vgeoms in entity_vgeoms(env).items():
+        for i, vg in enumerate(vgeoms):
+            pos, quat = to_np(vg.get_pos()[0]), to_np(vg.get_quat()[0])
+            rr.log(f"world/{name}/{i}", rr.Transform3D(translation=pos, quaternion=wxyz_to_xyzw(quat)))
 
-    for link in u.agent.robot.links:
-        p = to_np(link.pose.raw_pose[0])
-        rr.log(f"world/robot/{link.name}", rr.Transform3D(translation=p[:3], quaternion=wxyz_to_xyzw(p[3:])))
-
-    obj = o[OBJ_POSE]
-    tcp = o[TCP_POSE]
-    goal = o[GOAL_POS]
-    rr.log("world/cube", rr.Transform3D(translation=obj[:3], quaternion=wxyz_to_xyzw(obj[3:])))
-    rr.log("world/tcp", rr.Transform3D(translation=tcp[:3], quaternion=wxyz_to_xyzw(tcp[3:])))
+    tcp_pos, tcp_quat = (to_np(x[0]) for x in env.tcp_pose())
+    obj = to_np(env.object.get_pos()[0])
+    goal = to_np(env.goal_pos[0])
+    rr.log("world/tcp", rr.Transform3D(translation=tcp_pos, quaternion=wxyz_to_xyzw(tcp_quat)))
     placed = bool(to_np(info["is_obj_placed"])[0])
-    rr.log("world/goal", rr.Points3D([goal], radii=float(u.goal_thresh), colors=(40, 200, 80) if placed else (60, 120, 255)))
-    rr.log("world/tcp_to_obj", rr.LineStrips3D([[tcp[:3], obj[:3]]], colors=(255, 200, 0), radii=0.001))
+    rr.log("world/goal", rr.Points3D([goal], radii=env.goal_thresh, colors=(40, 200, 80) if placed else (60, 120, 255)))
+    rr.log("world/tcp_to_obj", rr.LineStrips3D([[tcp_pos, obj]], colors=(255, 200, 0), radii=0.001))
+    if hasattr(env, "world_tokens"):
+        log_tokens(env.world_tokens()[0])
 
-    d_tcp_obj = float(np.linalg.norm(obj[:3] - tcp[:3]))
-    d_obj_goal = float(np.linalg.norm(goal - obj[:3]))
     rr.log("plots/reward/reward", rr.Scalars(float(reward)))
     rr.log("plots/reward/value", rr.Scalars(float(value)))
-    rr.log("plots/dist/tcp_to_obj", rr.Scalars(d_tcp_obj))
-    rr.log("plots/dist/obj_to_goal", rr.Scalars(d_obj_goal))
+    rr.log("plots/dist/tcp_to_obj", rr.Scalars(float(np.linalg.norm(obj - tcp_pos))))
+    rr.log("plots/dist/obj_to_goal", rr.Scalars(float(np.linalg.norm(goal - obj))))
     rr.log("plots/dist/obj_z", rr.Scalars(float(obj[2])))
-    rr.log("plots/flags/is_grasped", rr.Scalars(float(o[IS_GRASPED])))
-    rr.log("plots/flags/success", rr.Scalars(float(to_np(info["success"])[0])))
-    rr.log("plots/flags/robot_static", rr.Scalars(float(to_np(info["is_robot_static"])[0])))
+    for flag in ("is_grasped", "success", "is_robot_static"):
+        rr.log(f"plots/flags/{flag}", rr.Scalars(float(to_np(info[flag])[0])))
     for name, a in zip(ACTION_NAMES, to_np(action[0])):
         rr.log(f"plots/action/{name}", rr.Scalars(float(a)))
-
-    if log_cameras:
-        rr.log("cameras/render", rr.Image(to_np(env.render()[0])).compress(jpeg_quality=85))
-        sensor = u._get_obs_sensor_data()["base_camera"]
-        rr.log("world/base_camera/image/rgb", rr.Image(to_np(sensor["rgb"][0])))
-        # ManiSkill depth is int16 millimetres.
-        rr.log("world/base_camera/image/depth", rr.DepthImage(to_np(sensor["depth"][0, ..., 0]), meter=1000.0))
+    if log_camera:
+        rr.log("cameras/render", rr.Image(env.render()[0]).compress(jpeg_quality=85))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model_path", default=str(ROOT / "checkpoints" / "rl_models" / "iter_2500.pt"))
+    parser.add_argument("--task", choices=TASKS, default="cube")
+    parser.add_argument("--reach", choices=("surface", "grasp"), default="surface", help="drill reward variant")
+    parser.add_argument("--model_path", default=None, help="default: the task's reference checkpoint")
     parser.add_argument("--num_episodes", type=int, default=10)
     parser.add_argument("--seed", type=int, default=EVAL_SEED_BASE, help="Episode i uses seed + i.")
     parser.add_argument("--stochastic", action="store_true", help="Sample actions (policy as trained) instead of the mean.")
     parser.add_argument("--speed", type=float, default=1.0, help="Real-time factor; 0 = as fast as possible.")
-    parser.add_argument("--sim_backend", default="physx_cpu", choices=["physx_cpu", "physx_cuda"])
-    parser.add_argument("--no_cameras", action="store_true", help="Skip render/base camera images.")
+    parser.add_argument("--no_camera", action="store_true", help="Skip the rendered camera image.")
+    parser.add_argument("--camera_res", type=int, nargs=2, default=(640, 480))
     parser.add_argument("--rr", default="serve", choices=["spawn", "serve", "connect", "save"])
     parser.add_argument("--rr_url", default="rerun+http://127.0.0.1:9876/proxy")
     parser.add_argument("--rr_path", default=str(ROOT / "logs" / "demo_policy.rrd"))
@@ -195,69 +177,49 @@ def main():
     parser.add_argument("--web_port", type=int, default=9090)
     args = parser.parse_args()
 
-    cfg = PPO_MANISKILL_PARAMETERS
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    env = gym.make(
-        cfg["env_id"],
-        num_envs=1,
-        obs_mode=cfg["obs_mode"],
-        control_mode=cfg["control_mode"],
-        reward_mode=cfg["reward_mode"],
-        render_mode="rgb_array",
-        sim_backend=args.sim_backend,
-    )
-    if isinstance(env.action_space, gym.spaces.Dict):
-        env = FlattenActionSpaceWrapper(env)
-    obs_dim = env.observation_space.shape[-1]
-    act_dim = env.action_space.shape[-1]
-
-    ckpt = torch.load(args.model_path, map_location=device)
-    actor = GaussianActor(obs_dim, act_dim, cfg["hidden_sizes"]).to(device).eval()
-    critic = ValueNet(obs_dim, cfg["hidden_sizes"]).to(device).eval()
-    actor.load_state_dict(ckpt["actor"])
-    critic.load_state_dict(ckpt["critic"])
-    print(f"Loaded {args.model_path} (iteration {ckpt.get('iteration', '?')}), "
-          f"std={torch.exp(actor.log_std).mean().item():.3f}")
+    render_res = None if args.no_camera else tuple(args.camera_res)
+    env = make_env(args.task, 1, render_res=render_res, reach=args.reach)
+    device = env.device
+    model_path = Path(args.model_path or DEFAULT_MODELS[args.task])
+    agent = PPOAgent(CONFIGS[args.task], env.single_observation_space.shape[0], env.single_action_space.shape[0], device)
+    iteration = agent.load(str(model_path))
+    agent.eval_mode()
+    print(f"Loaded {model_path} (iteration {iteration}), std={torch.exp(agent.actor.log_std).mean().item():.3f}")
 
     init_rerun(args)
-    dt = env.unwrapped.control_timestep
+    log_static_scene(env)
+    dt = env.control_timestep
     gen = torch.Generator(device=device).manual_seed(args.seed)
-    frame = 0
-    n_success = 0
+    frame = n_success = 0
 
     try:
         for ep in range(args.num_episodes):
-            obs, info = env.reset(seed=args.seed + ep)
-            if ep == 0:
-                log_static_scene(env)
-            obs = obs.to(device)
+            with torch.inference_mode():
+                obs, _ = env.reset(seed=args.seed + ep)
             ep_return, done, t, first_success = 0.0, False, 0, None
             t_start = time.perf_counter()
-
             while not done:
                 with torch.inference_mode():
-                    mu = actor.act_inference(obs)
+                    action = agent.predict_action(obs)
                     if args.stochastic:
-                        noise = torch.randn(mu.shape, generator=gen, device=device)
-                        mu = mu + torch.exp(actor.log_std) * noise
-                    action = torch.clamp(mu, -1.0, 1.0)
-                    value = critic(obs)
-
-                obs, reward, terminated, truncated, info = env.step(action)
-                obs = obs.to(device)
+                        noise = torch.randn(action.shape, generator=gen, device=device)
+                        action = torch.clamp(action + torch.exp(agent.actor.log_std) * noise, -1.0, 1.0)
+                    value = agent.critic(obs)
+                    obs, reward, terminated, truncated, info = env.step(action)
+                done = bool((terminated | truncated)[0])
+                # on the last step the env has already auto-reset; the finished episode's info is in final_info
+                step_info = info["final_info"] if done else info
                 t += 1
                 frame += 1
                 ep_return += float(reward[0])
-                done = bool((terminated | truncated)[0])
-                if first_success is None and bool(info["success"][0]):
+                if first_success is None and bool(step_info["success"][0]):
                     first_success = t
 
                 rr.set_time("frame", sequence=frame)
                 rr.set_time("sim_time", duration=frame * dt)
                 rr.set_time("episode", sequence=ep)
                 rr.set_time("ep_step", sequence=t)
-                log_step(env, obs, action, reward[0], value[0], info, not args.no_cameras)
+                log_step(env, action, reward[0], value[0], step_info, render_res is not None)
 
                 if args.speed > 0:
                     lag = t_start + t * dt / args.speed - time.perf_counter()
@@ -272,8 +234,6 @@ def main():
             print(msg)
     except KeyboardInterrupt:
         print("Interrupted.")
-    finally:
-        env.close()
     print(f"Success: {n_success}/{args.num_episodes}")
     if args.rr == "serve":
         print("Viewer server still running; Ctrl+C to exit.")
