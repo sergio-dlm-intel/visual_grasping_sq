@@ -2,6 +2,8 @@
 
 Created 2026-10-06. Synthesises the sessions of 2026-10-01 to 2026-10-06.
 
+> **2026-12-02:** a parallel track (World-model tracking on MimicGen) is planned in [2026-11-30_superquadric-mimic-plan.md](2026-11-30_superquadric-mimic-plan.md). Drill S1 is frozen at its current results, and this pipeline serves as its PPO baseline.
+
 ## Goal
 A Franka policy that picks any rigid object and carries it to a target, by splitting the problem in two:
 - **Perception:** cameras → SuperDec superquadrics.

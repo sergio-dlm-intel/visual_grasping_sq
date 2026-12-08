@@ -4,3 +4,4 @@ logs/
 *.rrd
 __pycache__/
 checkpoints/
+/references
