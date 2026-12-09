@@ -3,4 +3,4 @@
 	url = https://github.com/elisabettafedele/superdec.git
 [submodule "submodules/rl_lab"]
 	path = submodules/rl_lab
-	url = https://github.com/sergio-alberto-dlm/rl_lab.git
+	url = https://github.com/sergio-dlm-intel/rl_lab.git
